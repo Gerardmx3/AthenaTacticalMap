@@ -1,0 +1,28 @@
+<UserControl x:Class="AthenaTacticalMap.Views.PanelJugadores"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Border Background="#252526" BorderBrush="#3E3E42" BorderThickness="1,0,0,0">
+        <Grid Margin="10">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.Row="0" Text="Jugadores Conectados" Foreground="White" FontSize="18" FontWeight="Bold" Margin="0,0,0,10"/>
+            <TextBox Grid.Row="1" x:Name="TxtBuscador" Padding="5" Margin="0,0,0,10" Background="#1E1E1E" Foreground="White" BorderBrush="#3E3E42" TextChanged="TxtBuscador_TextChanged"/>
+
+            <ListBox Grid.Row="2" x:Name="ListaJugadores" Background="Transparent" BorderThickness="0" Foreground="White">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Orientation="Horizontal" Margin="0,5">
+                            <TextBlock Text="{Binding Nombre}" FontWeight="Bold" Width="100"/>
+                            <TextBlock Text="{Binding Bando}" Foreground="#AAAAAA" Width="80"/>
+                            <TextBlock Text="{Binding Rol}" Foreground="#4CAF50"/>
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Grid>
+    </Border>
+</UserControl>

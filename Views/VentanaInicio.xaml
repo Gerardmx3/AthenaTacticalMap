@@ -1,0 +1,41 @@
+<Window x:Class="AthenaTacticalMap.Views.VentanaInicio"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Bienvenido a Metis Tactical Map" Height="400" Width="500" WindowStartupLocation="CenterScreen" Background="#F8F8F7">
+  <Grid Margin="30">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <TextBlock Text="Configura tu Perfil" FontSize="28" FontWeight="Bold" Foreground="#272B1C" Margin="0,0,0,20"/>
+
+    <StackPanel Grid.Row="1">
+      <TextBlock Text="Nombre del Perfil" Foreground="#648016" Margin="0,0,0,5"/>
+      <TextBox x:Name="TxtNombre" Padding="5" Margin="0,0,0,15" BorderBrush="#D8E6B2"/>
+
+      <TextBlock Text="Nombre de la Compañía / Clan" Foreground="#648016" Margin="0,0,0,5"/>
+      <TextBox x:Name="TxtCompania" Padding="5" Margin="0,0,0,15" BorderBrush="#D8E6B2"/>
+
+      <TextBlock Text="Avatar (Imagen)" Foreground="#648016" Margin="0,0,0,5"/>
+      <Button Content="Seleccionar Imagen..." Padding="10,5" HorizontalAlignment="Left" Click="BtnAvatar_Click" Background="#ECEDE8" BorderBrush="#D8E6B2"/>
+    </StackPanel>
+
+    <Button Grid.Row="2" Content="Comenzar" Padding="20,10" Background="#648016" Foreground="White" BorderThickness="0" FontWeight="Bold" Click="BtnComenzar_Click">
+      <Button.Resources>
+        <Style TargetType="Button">
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="Button">
+                <Border Background="{TemplateBinding Background}" CornerRadius="8">
+                  <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Style>
+      </Button.Resources>
+    </Button>
+  </Grid>
+</Window>

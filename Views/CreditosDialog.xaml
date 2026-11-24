@@ -1,0 +1,44 @@
+<Window x:Class="AthenaTacticalMap.Views.CreditosDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Créditos" Width="480" Height="340" WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize" Background="{DynamicResource AppBackground}"
+        Foreground="{DynamicResource TextPrimary}">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,18">
+            <TextBlock Text="Créditos y atribuciones" FontSize="22" FontWeight="Bold"/>
+            <TextBlock Text="Metis Tactical Map" Foreground="{DynamicResource TextSecondary}" Margin="0,4,0,0"/>
+        </StackPanel>
+
+        <Border Grid.Row="1" Background="{DynamicResource PanelBackground}"
+                BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="6" Padding="16">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                    <TextBlock Text="ARMA 3" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource Accent}"/>
+                    <TextBlock Text="Desarrollado y publicado por Bohemia Interactive a.s."
+                               TextWrapping="Wrap" Margin="0,8,0,0"/>
+                    <TextBlock Text="Arma 3 y sus marcas son propiedad de Bohemia Interactive a.s. Este proyecto es independiente, no oficial y no está afiliado ni respaldado por Bohemia Interactive."
+                               TextWrapping="Wrap" Margin="0,12,0,0"/>
+                    <TextBlock Text="Sitio oficial: www.bohemia.net" Foreground="{DynamicResource TextSecondary}"
+                               TextWrapping="Wrap" Margin="0,12,0,0"/>
+                    <Separator Margin="0,16,0,12"/>
+                    <TextBlock Text="AGRADECIMIENTO ESPECIAL" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource Accent}"/>
+                    <TextBlock Text="Nuestro agradecimiento a Skruis, creador de Athena - An ARMA 2nd Screen Application, por la inspiración para este proyecto."
+                               TextWrapping="Wrap" Margin="0,6,0,0"/>
+                    <TextBlock Text="Referencia: forums.bohemia.net/forums/topic/171846-athena-an-arma-2nd-screen-application/"
+                               Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <Button Grid.Row="2" Content="Cerrar" Width="100" Padding="10,6" Margin="0,18,0,0"
+                HorizontalAlignment="Right" Background="{DynamicResource Accent}" Foreground="White"
+                BorderThickness="0" IsDefault="True" IsCancel="True"/>
+    </Grid>
+</Window>

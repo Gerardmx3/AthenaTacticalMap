@@ -1,0 +1,22 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Colores Base (Modo Claro) -->
+    <SolidColorBrush x:Key="AppBackground" Color="#F8F8F7"/> <!-- color-background -->
+    <SolidColorBrush x:Key="PanelBackground" Color="#ECEDE8"/> <!-- color-surface -->
+    <SolidColorBrush x:Key="TextPrimary" Color="#272B1C"/> <!-- color-text -->
+    <SolidColorBrush x:Key="TextSecondary" Color="#666666"/>
+    <SolidColorBrush x:Key="Accent" Color="#648016"/>
+    <SolidColorBrush x:Key="BorderColor" Color="#E0E0E0"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.MenuBrushKey}" Color="#ECEDE8"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.MenuTextBrushKey}" Color="#272B1C"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.MenuHighlightBrushKey}" Color="#648016"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.MenuBarBrushKey}" Color="#ECEDE8"/>
+
+    <!-- Colores de Botones (Mismos colores para mantener identidad) -->
+    <SolidColorBrush x:Key="BtnPlay" Color="#648016"/>
+    <SolidColorBrush x:Key="BtnPause" Color="#99C12A"/>
+    <SolidColorBrush x:Key="BtnStop" Color="#150936"/>
+    <SolidColorBrush x:Key="BtnMark" Color="#234915"/>
+    <SolidColorBrush x:Key="BtnHover" Color="#20000000"/>
+</ResourceDictionary>
