@@ -4,8 +4,10 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -34,6 +36,7 @@ namespace AthenaTacticalMap.Views
         private readonly DispatcherTimer _timerGrabacion;
         private readonly DispatcherTimer _timerReproduccion;
         private readonly DispatcherTimer _viewportAnimationTimer;
+        private readonly DispatcherTimer _viewportRefreshTimer;
         private readonly Stopwatch _viewportAnimationStopwatch = new();
 
         private GrabacionMision? _grabacionCargada;
@@ -50,10 +53,19 @@ namespace AthenaTacticalMap.Views
         private List<Jugador> _listaJugadoresActual = new();
 
         private const double MAP_SIZE = 2048;
+        private const double SeparacionMinimaCuadriculaPixeles = 40;
+        private static readonly double[] EspaciadosCuadricula = { 1000, 500, 200, 100, 50, 20 };
         private double _gridSize = 1000;
         private double _worldSize = 30720;
+        private double _worldSizeAtGridRender = double.NaN;
+        private readonly List<Line> _gridLines = new();
+        private readonly List<(TextBlock Este, TextBlock Norte)> _gridLabels = new();
         private TiledMapViewer? _tiledMapViewer;
         private bool _datosArmaRealesRecibidos;
+        private string _worldNameRecibido = string.Empty;
+        private CancellationTokenSource? _descargaMapaCancellation;
+        private string? _mapaDescargando;
+        private string? _mapaDescargaFallida;
 
         public string NombreMapaActual => _mapManager.MapaActual;
 
@@ -88,9 +100,9 @@ namespace AthenaTacticalMap.Views
             BarraTimeline.Visibility = Visibility.Collapsed;
 
             _viewportController = new MapViewportController(MapScrollViewer, MapScaleTransform, MapCanvas);
+            ActualizarLimiteZoomMapa();
             _tiledMapViewer = new TiledMapViewer(MapaTilesCanvas, MapScrollViewer, MapScaleTransform,
                 MAP_SIZE, MAP_SIZE, _mapManager);
-            Loaded += (_, _) => _tiledMapViewer?.Actualizar();
 
             _timerGrabacion = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _timerGrabacion.Tick += TimerGrabacion_Tick;
@@ -100,6 +112,13 @@ namespace AthenaTacticalMap.Views
 
             _viewportAnimationTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
             _viewportAnimationTimer.Tick += ViewportAnimation_Tick;
+            _viewportRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+            _viewportRefreshTimer.Tick += ViewportRefresh_Tick;
+            Loaded += (_, _) =>
+            {
+                _tiledMapViewer?.Actualizar();
+                _viewportRefreshTimer.Start();
+            };
 
             if (!string.IsNullOrEmpty(_perfil.NombrePerfil))
                 TxtAvatarInicial.Text = _perfil.NombrePerfil.Substring(0, 1).ToUpper();
@@ -110,15 +129,15 @@ namespace AthenaTacticalMap.Views
             AplicarFiltroBandos();
 
             DibujarLineasCuadricula();
-            MapScrollViewer.ScrollChanged += (s, e) =>
+            MapScrollViewer.ScrollChanged += (_, _) =>
             {
-                ActualizarEtiquetasCuadricula();
-                _tiledMapViewer?.Actualizar();
+                ActualizarCuadriculaEnVista();
+                _viewportRefreshTimer.Start();
             };
-            MapScaleTransform.Changed += (s, e) =>
+            MapScaleTransform.Changed += (_, _) =>
             {
-                ActualizarEtiquetasCuadricula();
-                _tiledMapViewer?.Actualizar();
+                ActualizarCuadriculaEnVista();
+                _viewportRefreshTimer.Start();
             };
 
             TxtConfigPerfil.Text = _perfil.NombrePerfil;
@@ -129,6 +148,8 @@ namespace AthenaTacticalMap.Views
             {
                 _simuladorDatosArma.Detener();
                 _viewportAnimationTimer.Stop();
+                _viewportRefreshTimer.Stop();
+                _descargaMapaCancellation?.Cancel();
             };
             _simuladorDatosArma.Iniciar();
 
@@ -150,12 +171,10 @@ namespace AthenaTacticalMap.Views
                 return;
             }
 
-            if (paquete.GridSize > 0 && double.IsFinite(paquete.GridSize) &&
-                paquete.WorldSize > 0 && double.IsFinite(paquete.WorldSize) &&
-                (_gridSize != paquete.GridSize || _worldSize != paquete.WorldSize))
+            if (paquete.WorldSize > 0 && double.IsFinite(paquete.WorldSize) && _worldSize != paquete.WorldSize)
             {
                 _worldSize = paquete.WorldSize;
-                RedibujarCuadricula(paquete.GridSize);
+                ActualizarCuadriculaDinamica();
             }
 
             _listaJugadoresActual = paquete.Jugadores;
@@ -410,7 +429,8 @@ namespace AthenaTacticalMap.Views
             double alto = Math.Max(maximoY - minimoY, 1);
             double escalaX = MapScrollViewer.ViewportWidth / ancho;
             double escalaY = MapScrollViewer.ViewportHeight / alto;
-            double escalaFinal = Math.Clamp(Math.Min(escalaX, escalaY) * 0.9, 0.2, 5.0);
+            double escalaFinal = Math.Clamp(Math.Min(escalaX, escalaY) * 0.9,
+                MapViewportController.MinZoom, _viewportController.MaxZoom);
 
             AnimarVistaAlCentro(new Point((minimoX + maximoX) / 2, (minimoY + maximoY) / 2), escalaFinal);
         }
@@ -419,7 +439,7 @@ namespace AthenaTacticalMap.Views
         {
             _viewportAnimationTimer.Stop();
             _zoomInicio = MapScaleTransform.ScaleX;
-            _zoomDestino = Math.Clamp(escala, 0.2, 5.0);
+            _zoomDestino = Math.Clamp(escala, MapViewportController.MinZoom, _viewportController.MaxZoom);
             _centroVistaDestino = centro;
             _viewportAnimationStopwatch.Restart();
             _viewportAnimationTimer.Start();
@@ -434,6 +454,7 @@ namespace AthenaTacticalMap.Views
 
             MapScaleTransform.ScaleX = escala;
             MapScaleTransform.ScaleY = escala;
+            ActualizarCuadriculaDinamica();
             MapScrollViewer.UpdateLayout();
 
             double offsetX = _centroVistaDestino.X * escala - MapScrollViewer.ViewportWidth / 2;
@@ -958,76 +979,46 @@ namespace AthenaTacticalMap.Views
                 : $"Mapa actual: {_mapManager.MapaActual}";
         }
 
-        private async void MenuImportarMapa_Click(object sender, RoutedEventArgs e)
+        private void BtnEliminarMapa_Click(object sender, RoutedEventArgs e)
         {
-            if (string.IsNullOrWhiteSpace(_mapManager.MapaActual))
+            if (ListaConfigMapas.SelectedItem is not string nombreMapa)
             {
-                MessageBox.Show(this,
-                    "Conéctate a Arma 3 primero para que la aplicación conozca el nombre del mapa que debe importar.",
-                    "Mapa no identificado", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "Selecciona un mapa de la lista.", "Gestión de Mapas", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-            var selector = new OpenFolderDialog
-            {
-                Title = $"Selecciona la carpeta exportada manualmente para {_mapManager.MapaActual}",
-                Multiselect = false
-            };
-
-            if (selector.ShowDialog(this) != true)
+            MessageBoxResult confirmacion = MessageBox.Show(this,
+                $"¿Eliminar '{nombreMapa}' y todos sus tiles de la caché local? Esta acción no se puede deshacer.",
+                "Eliminar mapa", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (confirmacion != MessageBoxResult.Yes)
             {
                 return;
             }
-
-            if (sender is Control control)
-            {
-                control.IsEnabled = false;
-            }
-
-            string carpetaOrigen = selector.FolderName;
-            string nombreMapa = _mapManager.MapaActual;
-            BarraProgresoImportacion.Value = 0;
-            TextoProgresoImportacion.Text = $"Importando {nombreMapa}...";
-            PanelProgresoImportacion.Visibility = Visibility.Visible;
-            AppLogger.Info($"Inicio de importación manual del mapa '{nombreMapa}' desde '{carpetaOrigen}'.");
 
             try
             {
-                var progreso = new Progress<MapManager.ProgresoImportacion>(estado =>
+                _mapManager.EliminarMapa(nombreMapa);
+                if (string.Equals(_worldNameRecibido, nombreMapa, StringComparison.OrdinalIgnoreCase))
                 {
-                    BarraProgresoImportacion.Value = estado.Porcentaje;
-                    TextoProgresoImportacion.Text = $"{estado.NombreMapa}: {estado.ArchivosProcesados}/{estado.TotalArchivos} archivos · {estado.Porcentaje:F0}%";
-                });
-
-                await Task.Run(() => _mapManager.ImportarMapaDesdeCarpeta(carpetaOrigen, nombreMapa, progreso));
-                _mapManager.CargarMapa(nombreMapa);
-                _worldSize = _mapManager.MapaActualDatos?.TamañoMundo ?? _worldSize;
-                RedibujarCuadricula(_gridSize);
-                ActualizarListaConfigMapas();
-                BarraProgresoImportacion.Value = 100;
-                TextoProgresoImportacion.Text = $"Importación de {nombreMapa} completada.";
-                AppLogger.Info($"Importación manual del mapa '{nombreMapa}' completada.");
-                MessageBox.Show(this,
-                    $"El mapa '{nombreMapa}' se importó correctamente en:\n{System.IO.Path.Combine(_mapManager.CarpetaMapas, nombreMapa)}",
-                    "Importación completada", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is ArgumentException ||
-                                       ex is UnauthorizedAccessException || ex is InvalidOperationException ||
-                                       ex is System.Security.SecurityException)
-            {
-                AppLogger.Error($"Error durante la importación manual del mapa '{nombreMapa}' desde '{carpetaOrigen}'.", ex);
-                MessageBox.Show(this,
-                    $"No se pudo importar el mapa: {ex.Message}\n\nLog: {AppLogger.LogFilePath}",
-                    "Error al importar", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-            finally
-            {
-                PanelProgresoImportacion.Visibility = Visibility.Collapsed;
-                RestaurarEstadoConexionArma();
-                if (sender is Control controlAlFinal)
-                {
-                    controlAlFinal.IsEnabled = true;
+                    _mapaDescargaFallida = nombreMapa;
                 }
+
+                if (_mapManager.MapaActualDatos == null)
+                {
+                    _worldSize = 30720;
+                    ActualizarLimiteZoomMapa();
+                    RedibujarCuadricula(_gridSize);
+                    TextoMapa.Text = $"Mapa '{nombreMapa}' eliminado de la caché local.";
+                    TextoMapa.Foreground = Brushes.Gold;
+                }
+
+                ActualizarListaConfigMapas();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
+            {
+                AppLogger.Error($"No se pudo eliminar la caché del mapa '{nombreMapa}'.", ex);
+                MessageBox.Show(this, $"No se pudo eliminar el mapa: {ex.Message}",
+                    "Error al eliminar mapa", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -1166,104 +1157,240 @@ namespace AthenaTacticalMap.Views
             }
 
             _gridSize = gridSize;
-            GridOverlay.Children.Clear();
-            GridLabelsOverlay.Children.Clear();
+            _worldSizeAtGridRender = _worldSize;
+            ActualizarLineasCuadriculaVisibles();
+            TxtEscala.Text = $"Grid: {FormatearDistancia(gridSize)} | Mundo: {FormatearDistancia(_worldSize)}";
+            ActualizarEtiquetasCuadricula();
+        }
 
-            var brush = new SolidColorBrush(Color.FromArgb(190, 25, 25, 25));
-            int lineCount = (int)Math.Floor(_worldSize / gridSize);
+        private void ViewportRefresh_Tick(object? sender, EventArgs e)
+        {
+            _viewportRefreshTimer.Stop();
+            _tiledMapViewer?.Actualizar();
+        }
 
-            for (int index = 0; index <= lineCount; index++)
+        private void ActualizarCuadriculaEnVista()
+        {
+            ActualizarCuadriculaDinamica();
+            ActualizarLineasCuadriculaVisibles();
+            ActualizarEtiquetasCuadricula();
+        }
+
+        private void ActualizarCuadriculaDinamica()
+        {
+            if (_worldSize <= 0 || !double.IsFinite(_worldSize) || MapScaleTransform.ScaleX <= 0)
             {
-                double mapPosition = index * gridSize / _worldSize * MAP_SIZE;
-                GridOverlay.Children.Add(new Line
-                {
-                    X1 = mapPosition,
-                    Y1 = 0,
-                    X2 = mapPosition,
-                    Y2 = MAP_SIZE,
-                    Stroke = brush,
-                    StrokeThickness = 1.2
-                });
-                GridOverlay.Children.Add(new Line
-                {
-                    X1 = 0,
-                    Y1 = mapPosition,
-                    X2 = MAP_SIZE,
-                    Y2 = mapPosition,
-                    Stroke = brush,
-                    StrokeThickness = 1.2
-                });
+                return;
             }
 
-            TxtEscala.Text = $"Grid: {FormatearDistancia(gridSize)} | Mundo: {FormatearDistancia(_worldSize)} m";
-            ActualizarEtiquetasCuadricula();
+            double metrosPorPixel = _worldSize / (MAP_SIZE * MapScaleTransform.ScaleX);
+            double distanciaObjetivo = metrosPorPixel * SeparacionMinimaCuadriculaPixeles;
+            double nuevoEspaciado = CalcularEspaciadoLegible(distanciaObjetivo);
+            if (Math.Abs(nuevoEspaciado - _gridSize) >= 0.001 ||
+                Math.Abs(_worldSizeAtGridRender - _worldSize) >= 0.001)
+            {
+                RedibujarCuadricula(nuevoEspaciado);
+            }
+        }
+
+        private void ActualizarLineasCuadriculaVisibles()
+        {
+            double scale = MapScaleTransform.ScaleX;
+            double gridSpacing = _gridSize / _worldSize * MAP_SIZE;
+            if (_worldSize <= 0 || gridSpacing <= 0 || !double.IsFinite(gridSpacing) ||
+                !double.IsFinite(scale) || scale <= 0 || MapScrollViewer.ViewportWidth <= 0 || MapScrollViewer.ViewportHeight <= 0)
+            {
+                return;
+            }
+
+            double minX = Math.Clamp(MapScrollViewer.HorizontalOffset / scale, 0, MAP_SIZE);
+            double minY = Math.Clamp(MapScrollViewer.VerticalOffset / scale, 0, MAP_SIZE);
+            double maxX = Math.Clamp((MapScrollViewer.HorizontalOffset + MapScrollViewer.ViewportWidth) / scale, 0, MAP_SIZE);
+            double maxY = Math.Clamp((MapScrollViewer.VerticalOffset + MapScrollViewer.ViewportHeight) / scale, 0, MAP_SIZE);
+            int maxGridIndex = (int)Math.Floor(_worldSize / _gridSize);
+            int firstX = Math.Max(0, (int)Math.Ceiling(CanvasToWorldMeters(minX, isNorthing: false) / _gridSize));
+            int lastX = Math.Min(maxGridIndex, (int)Math.Floor(CanvasToWorldMeters(maxX, isNorthing: false) / _gridSize));
+            int firstNorthing = Math.Max(0, (int)Math.Ceiling(CanvasToWorldMeters(maxY, isNorthing: true) / _gridSize));
+            int lastNorthing = Math.Min(maxGridIndex, (int)Math.Floor(CanvasToWorldMeters(minY, isNorthing: true) / _gridSize));
+            int countX = Math.Max(0, lastX - firstX + 1);
+            int countNorthing = Math.Max(0, lastNorthing - firstNorthing + 1);
+            int visibleLineCount = countX + countNorthing;
+            var brush = new SolidColorBrush(Color.FromRgb(190, 200, 210));
+
+            while (_gridLines.Count < visibleLineCount)
+            {
+                var line = new Line
+                {
+                    Stroke = brush,
+                    IsHitTestVisible = false
+                };
+                _gridLines.Add(line);
+                GridOverlay.Children.Add(line);
+            }
+
+            for (int index = 0; index < _gridLines.Count; index++)
+            {
+                Line line = _gridLines[index];
+                if (index < countX)
+                {
+                    double x = WorldMetersToCanvas((firstX + index) * _gridSize, isNorthing: false);
+                    line.X1 = x;
+                    line.X2 = x;
+                    line.Y1 = minY;
+                    line.Y2 = maxY;
+                    AplicarEstiloLineaCuadricula(line, firstX + index, scale);
+                    line.Visibility = Visibility.Visible;
+                }
+                else if (index < visibleLineCount)
+                {
+                    int northingIndex = firstNorthing + index - countX;
+                    double y = WorldMetersToCanvas(northingIndex * _gridSize, isNorthing: true);
+                    line.X1 = minX;
+                    line.X2 = maxX;
+                    line.Y1 = y;
+                    line.Y2 = y;
+                    AplicarEstiloLineaCuadricula(line, northingIndex, scale);
+                    line.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    line.Visibility = Visibility.Collapsed;
+                }
+            }
+        }
+
+        private void AplicarEstiloLineaCuadricula(Line line, int gridIndex, double scale)
+        {
+            double metrosDesdeOrigen = gridIndex * _gridSize;
+            bool esLineaPrincipal = Math.Abs(metrosDesdeOrigen % 1000) < 0.001;
+            bool esLineaSecundaria = Math.Abs(metrosDesdeOrigen % 500) < 0.001;
+            line.StrokeThickness = (esLineaPrincipal ? 0.8 : esLineaSecundaria ? 0.6 : 0.4) / scale;
+            line.Opacity = esLineaPrincipal ? 0.32 : esLineaSecundaria ? 0.20 : 0.12;
+        }
+
+        private static double CalcularEspaciadoLegible(double distanciaObjetivo)
+        {
+            if (!double.IsFinite(distanciaObjetivo) || distanciaObjetivo <= 0)
+            {
+                return EspaciadosCuadricula[0];
+            }
+
+            for (int index = EspaciadosCuadricula.Length - 1; index >= 0; index--)
+            {
+                if (EspaciadosCuadricula[index] >= distanciaObjetivo)
+                {
+                    return EspaciadosCuadricula[index];
+                }
+            }
+
+            return EspaciadosCuadricula[0];
         }
 
         private void ActualizarEtiquetasCuadricula()
         {
-            GridLabelsOverlay.Children.Clear();
             double gridSpacing = _gridSize / _worldSize * MAP_SIZE;
             double scale = MapScaleTransform.ScaleX;
-            double offsetX = MapScrollViewer.HorizontalOffset;
-            double offsetY = MapScrollViewer.VerticalOffset;
             if (_gridSize <= 0 || _worldSize <= 0 || gridSpacing <= 0 ||
                 !double.IsFinite(gridSpacing) || !double.IsFinite(scale) || scale <= 0)
             {
                 return;
             }
 
-            int lineCount = (int)Math.Floor(MAP_SIZE / gridSpacing);
-            for (int index = 0; index <= lineCount; index++)
+            double minX = Math.Clamp(MapScrollViewer.HorizontalOffset / scale, 0, MAP_SIZE);
+            double minY = Math.Clamp(MapScrollViewer.VerticalOffset / scale, 0, MAP_SIZE);
+            double maxX = Math.Clamp((MapScrollViewer.HorizontalOffset + MapScrollViewer.ViewportWidth) / scale, 0, MAP_SIZE);
+            double maxY = Math.Clamp((MapScrollViewer.VerticalOffset + MapScrollViewer.ViewportHeight) / scale, 0, MAP_SIZE);
+            int maxGridIndex = (int)Math.Floor(_worldSize / _gridSize);
+            int firstX = Math.Max(0, (int)Math.Ceiling(CanvasToWorldMeters(minX, isNorthing: false) / _gridSize));
+            int lastX = Math.Min(maxGridIndex, (int)Math.Floor(CanvasToWorldMeters(maxX, isNorthing: false) / _gridSize));
+            int firstY = Math.Max(0, (int)Math.Ceiling(CanvasToWorldMeters(maxY, isNorthing: true) / _gridSize));
+            int lastY = Math.Min(maxGridIndex, (int)Math.Floor(CanvasToWorldMeters(minY, isNorthing: true) / _gridSize));
+            int countX = Math.Max(0, lastX - firstX + 1);
+            int countY = Math.Max(0, lastY - firstY + 1);
+            int labelCount = Math.Max(countX, countY);
+
+            while (_gridLabels.Count < labelCount)
             {
-                double x = index * gridSpacing;
-                double y = index * gridSpacing;
-                double screenX = (x * scale) - offsetX;
-                double screenY = (y * scale) - offsetY;
-                string referencia = FormatearReferenciaCuadricula(index * _gridSize);
-
-                var etiquetaEste = new TextBlock
-                {
-                    Text = referencia,
-                    Foreground = Brushes.White,
-                    Background = new SolidColorBrush(Color.FromArgb(150, 0, 0, 0)),
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold
-                };
-                Canvas.SetLeft(etiquetaEste, screenX + 2);
-                Canvas.SetTop(etiquetaEste, 2);
-                GridLabelsOverlay.Children.Add(etiquetaEste);
-
-                var etiquetaNorte = new TextBlock
-                {
-                    Text = referencia,
-                    Foreground = Brushes.White,
-                    Background = new SolidColorBrush(Color.FromArgb(150, 0, 0, 0)),
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold
-                };
-                Canvas.SetLeft(etiquetaNorte, 2);
-                Canvas.SetTop(etiquetaNorte, screenY + 2);
-                GridLabelsOverlay.Children.Add(etiquetaNorte);
+                var este = CrearEtiquetaCuadricula();
+                var norte = CrearEtiquetaCuadricula();
+                _gridLabels.Add((este, norte));
+                GridLabelsOverlay.Children.Add(este);
+                GridLabelsOverlay.Children.Add(norte);
             }
+
+            for (int index = 0; index < _gridLabels.Count; index++)
+            {
+                (TextBlock este, TextBlock norte) = _gridLabels[index];
+                if (index < countX)
+                {
+                    int gridIndex = firstX + index;
+                    double coordenadaEste = gridIndex * _gridSize;
+                    este.Text = FormatearReferenciaCuadricula(coordenadaEste);
+                    double xCanvas = WorldMetersToCanvas(coordenadaEste, isNorthing: false);
+                    Canvas.SetLeft(este, xCanvas * scale - MapScrollViewer.HorizontalOffset + 2);
+                    Canvas.SetTop(este, 2);
+                    este.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    este.Visibility = Visibility.Collapsed;
+                }
+
+                int northIndex = firstY + index;
+                if (index < countY)
+                {
+                    double coordenadaNorte = northIndex * _gridSize;
+                    norte.Text = FormatearReferenciaCuadricula(coordenadaNorte);
+                    Canvas.SetLeft(norte, 2);
+                    double yCanvas = WorldMetersToCanvas(coordenadaNorte, isNorthing: true);
+                    Canvas.SetTop(norte, yCanvas * scale - MapScrollViewer.VerticalOffset + 2);
+                    norte.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    norte.Visibility = Visibility.Collapsed;
+                }
+            }
+        }
+
+        private static TextBlock CrearEtiquetaCuadricula()
+        {
+            return new TextBlock
+            {
+                Foreground = Brushes.White,
+                Background = new SolidColorBrush(Color.FromArgb(205, 0, 0, 0)),
+                Padding = new Thickness(3, 1, 3, 1),
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                IsHitTestVisible = false
+            };
         }
 
         private static string FormatearDistancia(double distancia)
         {
             return distancia >= 1000
-                ? $"{distancia / 1000:0.#}k"
-                : distancia.ToString("0");
+                ? $"{distancia / 1000:0.#} km"
+                : $"{distancia:0} m";
         }
 
         private string FormatearReferenciaCuadricula(double coordenadaMundo)
         {
-            int digitos = _gridSize switch
-            {
-                <= 100 => 3,
-                <= 1000 => 2,
-                _ => 1
-            };
-            int referencia = (int)Math.Round(coordenadaMundo / _gridSize);
+            double precisionReferencia = _gridSize >= 1000 ? 1000 : _gridSize >= 100 ? 100 : 10;
+            int digitos = precisionReferencia == 1000 ? 2 : precisionReferencia == 100 ? 3 : 4;
+            int referencia = (int)Math.Floor(Math.Clamp(coordenadaMundo, 0, _worldSize) / precisionReferencia);
             return referencia.ToString($"D{digitos}");
+        }
+
+        private double CanvasToWorldMeters(double position, bool isNorthing)
+        {
+            double canvasPosition = Math.Clamp(isNorthing ? MAP_SIZE - position : position, 0, MAP_SIZE);
+            return canvasPosition / MAP_SIZE * _worldSize;
+        }
+
+        private double WorldMetersToCanvas(double meters, bool isNorthing)
+        {
+            double worldPosition = Math.Clamp(meters / _worldSize, 0, 1) * MAP_SIZE;
+            return isNorthing ? MAP_SIZE - worldPosition : worldPosition;
         }
 
         private void MapCanvas_MouseMove(object sender, MouseEventArgs e)
@@ -1287,17 +1414,9 @@ namespace AthenaTacticalMap.Views
                 CentroPunto.Visibility = Visibility.Visible;
             }
 
-            double eastingMundo = posMap.X / MAP_SIZE * _worldSize;
-            double northingMundo = posMap.Y / MAP_SIZE * _worldSize;
-            int easting = (int)Math.Floor(eastingMundo / _gridSize);
-            int northing = (int)Math.Floor(northingMundo / _gridSize);
-            int digitosReferencia = _gridSize switch
-            {
-                <= 100 => 3,
-                <= 1000 => 2,
-                _ => 1
-            };
-            TxtCoordenadas.Text = $"Easting (X): {easting.ToString($"D{digitosReferencia}")}, Northing (Y): {northing.ToString($"D{digitosReferencia}")}";
+            double easting = CanvasToWorldMeters(posMap.X, isNorthing: false);
+            double northing = CanvasToWorldMeters(posMap.Y, isNorthing: true);
+            TxtCoordenadas.Text = $"Easting (X): {FormatearReferenciaCuadricula(easting)}, Northing (Y): {FormatearReferenciaCuadricula(northing)}";
 
             if (_panActivo && MapCanvas.IsMouseCaptured) _viewportController.DoPan(posScreen);
 
@@ -1360,16 +1479,11 @@ namespace AthenaTacticalMap.Views
         private void MapCanvas_MouseWheel(object sender, MouseWheelEventArgs e)
         {
             double zoomFactor = e.Delta > 0 ? 1.12 : 1 / 1.12;
-            double newScale = Math.Clamp(MapScaleTransform.ScaleX * zoomFactor, 0.2, 5.0);
-            var mousePos = e.GetPosition(MapCanvas);
-
-            double oldScale = MapScaleTransform.ScaleX;
-            MapScaleTransform.ScaleX = newScale; MapScaleTransform.ScaleY = newScale;
-
-            double offsetX = MapScrollViewer.HorizontalOffset; double offsetY = MapScrollViewer.VerticalOffset;
-            MapScrollViewer.ScrollToHorizontalOffset(offsetX + (mousePos.X * (newScale - oldScale)));
-            MapScrollViewer.ScrollToVerticalOffset(offsetY + (mousePos.Y * (newScale - oldScale)));
-            ActualizarEtiquetasCuadricula();
+            double requestedScale = MapScaleTransform.ScaleX * zoomFactor;
+            _viewportController.ZoomAt(e.GetPosition(MapScrollViewer), requestedScale);
+            ActualizarCuadriculaDinamica();
+            _viewportRefreshTimer.Start();
+            e.Handled = true;
         }
 
         private void MapCanvas_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1858,60 +1972,135 @@ namespace AthenaTacticalMap.Views
             }
         }
 
-        private void CapasMapa_Changed(object sender, RoutedEventArgs e)
+        private async void ServicioArma_DatosRecibidos(string jsonData)
         {
-            if (_tiledMapViewer == null)
+            try
             {
-                return;
-            }
+                Debug.WriteLine($"[METIS - APP C#] Datos recibidos de Arma 3: {jsonData}");
+                using var doc = JsonDocument.Parse(jsonData);
+                ArmaPayload payload = LeerPayloadArma(doc.RootElement);
+                string? nombreMapa = string.IsNullOrWhiteSpace(payload.WorldName)
+                    ? null
+                    : MapManager.ValidarNombreMapa(payload.WorldName);
+                if (nombreMapa != null)
+                {
+                    _worldNameRecibido = nombreMapa;
+                }
 
-            if (sender == CheckCapaSat)
-            {
-                _tiledMapViewer.EstablecerCapaVisible("sat", CheckCapaSat.IsChecked == true);
+                bool mapaNoInstalado = nombreMapa != null && !_mapManager.EstaMapaInstalado(nombreMapa);
+                string? avisoMapa = ActualizarMapaDesdePayload(payload, permitirCargarMapa: !mapaNoInstalado);
+
+                var jugadores = payload.Players.Select(ParsearJugadorArma).ToList();
+                _datosArmaRealesRecibidos = true;
+                _listaJugadoresActual = jugadores;
+                _jugadoresActivos = jugadores;
+                AplicarFiltroBandos();
+
+                if (mapaNoInstalado)
+                {
+                    if (string.Equals(_mapaDescargando, nombreMapa, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(_mapaDescargaFallida, nombreMapa, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    _descargaMapaCancellation?.Cancel();
+                    var cancellation = new CancellationTokenSource();
+                    _descargaMapaCancellation = cancellation;
+                    _mapaDescargando = nombreMapa;
+                    await DescargarMapaAsync(nombreMapa!, payload.WorldSize, cancellation);
+                    return;
+                }
+
+                if (_descargaMapaCancellation != null)
+                {
+                    _descargaMapaCancellation.Cancel();
+                    _descargaMapaCancellation = null;
+                    _mapaDescargando = null;
+                    PanelProgresoDescarga.Visibility = Visibility.Collapsed;
+                }
+                _mapaDescargaFallida = null;
+
+                TextoMapa.Text = avisoMapa ?? $"🟢 Conectado a Arma 3 · {NombreMapaActual} · {jugadores.Count} jugadores";
+                TextoMapa.Foreground = avisoMapa == null
+                    ? System.Windows.Media.Brushes.LightGreen
+                    : System.Windows.Media.Brushes.Gold;
             }
-            else if (sender == CheckCapaElevacion)
+            catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException || ex is FormatException ||
+                                       ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException)
             {
-                _tiledMapViewer.EstablecerCapaVisible("elevation", CheckCapaElevacion.IsChecked == true);
-            }
-            else if (sender == CheckCapaCarreteras)
-            {
-                _tiledMapViewer.EstablecerCapaVisible("roads", CheckCapaCarreteras.IsChecked == true);
-            }
-            else if (sender == CheckCapaUbicaciones)
-            {
-                _tiledMapViewer.EstablecerCapaVisible("locations", CheckCapaUbicaciones.IsChecked == true);
+                Debug.WriteLine($"[METIS - APP C#] Error al procesar datos: {ex}");
+                TextoMapa.Text = $"Error al procesar datos de Arma 3: {ex.Message}";
+                TextoMapa.Foreground = System.Windows.Media.Brushes.Red;
             }
         }
 
-        private void ServicioArma_DatosRecibidos(string jsonData)
+        private async Task DescargarMapaAsync(string nombreMapa, double? tamañoMundo, CancellationTokenSource cancellation)
         {
-            Dispatcher.Invoke(() =>
+            bool descargaFallida = false;
+            try
             {
-                try
-                {
-                    Debug.WriteLine($"[METIS - APP C#] Datos recibidos de Arma 3: {jsonData}");
-                    using var doc = JsonDocument.Parse(jsonData);
-                    ArmaPayload payload = LeerPayloadArma(doc.RootElement);
-                    string? avisoMapa = ActualizarMapaDesdePayload(payload);
+                PanelProgresoDescarga.Visibility = Visibility.Visible;
+                BarraProgresoDescarga.Value = 0;
+                TextoProgresoDescarga.Text = $"Descargando {nombreMapa}...";
+                TextoMapa.Text = $"Descargando mapa {nombreMapa}...";
+                TextoMapa.Foreground = Brushes.Gold;
 
-                    var jugadores = payload.Players.Select(ParsearJugadorArma).ToList();
-                    _datosArmaRealesRecibidos = true;
-                    _listaJugadoresActual = jugadores;
-                    _jugadoresActivos = jugadores;
-                    AplicarFiltroBandos();
-
-                    TextoMapa.Text = avisoMapa ?? $"🟢 Conectado a Arma 3 · {NombreMapaActual} · {jugadores.Count} jugadores";
-                    TextoMapa.Foreground = avisoMapa == null
-                        ? System.Windows.Media.Brushes.LightGreen
-                        : System.Windows.Media.Brushes.Gold;
-                }
-                catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException || ex is FormatException || ex is ArgumentException)
+                var progreso = new Progress<GithubMapDownloader.ProgresoDescarga>(estado =>
                 {
-                    Debug.WriteLine($"[METIS - APP C#] Error al procesar datos: {ex}");
-                    TextoMapa.Text = $"Error al procesar datos de Arma 3: {ex.Message}";
-                    TextoMapa.Foreground = System.Windows.Media.Brushes.Red;
+                    if (ReferenceEquals(_descargaMapaCancellation, cancellation))
+                    {
+                        BarraProgresoDescarga.Value = estado.Porcentaje;
+                        TextoProgresoDescarga.Text = $"{estado.NombreMapa}: {estado.ArchivosProcesados}/{estado.TotalArchivos} archivos · {estado.Porcentaje:F0}%";
+                    }
+                });
+
+                await _mapManager.DescargarMapaAsync(nombreMapa, progreso, cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(_descargaMapaCancellation, cancellation))
+                {
+                    return;
                 }
-            });
+
+                _mapManager.CargarMapa(nombreMapa, tamañoMundo);
+                _worldSize = _mapManager.MapaActualDatos?.TamañoMundo ?? _worldSize;
+                ActualizarLimiteZoomMapa();
+                RedibujarCuadricula(_gridSize);
+                ActualizarListaConfigMapas();
+                TextoMapa.Text = $"🟢 Conectado a Arma 3 · {NombreMapaActual} · {_jugadoresActivos.Count} jugadores";
+                TextoMapa.Foreground = Brushes.LightGreen;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException || ex is IOException ||
+                                       ex is InvalidDataException || ex is UnauthorizedAccessException || ex is ArgumentException ||
+                                       ex is InvalidOperationException || ex is JsonException)
+            {
+                if (ReferenceEquals(_descargaMapaCancellation, cancellation))
+                {
+                    descargaFallida = true;
+                    _mapaDescargaFallida = nombreMapa;
+                    AppLogger.Error($"No se pudo preparar la caché inicial del mapa '{nombreMapa}' desde Arma3Map.", ex);
+                    TextoMapa.Text = $"No se pudo descargar el mapa {nombreMapa}: {ex.Message}";
+                    TextoMapa.Foreground = Brushes.Red;
+                }
+            }
+            finally
+            {
+                if (ReferenceEquals(_descargaMapaCancellation, cancellation))
+                {
+                    _descargaMapaCancellation = null;
+                    _mapaDescargando = null;
+                    PanelProgresoDescarga.Visibility = Visibility.Collapsed;
+                    if (cancellation.IsCancellationRequested && !descargaFallida)
+                    {
+                        RestaurarEstadoConexionArma();
+                    }
+                }
+
+                cancellation.Dispose();
+            }
         }
 
         private ArmaPayload LeerPayloadArma(JsonElement root)
@@ -2013,35 +2202,54 @@ namespace AthenaTacticalMap.Views
             return numero;
         }
 
-        private string? ActualizarMapaDesdePayload(ArmaPayload payload)
+        private void ActualizarLimiteZoomMapa()
         {
-            bool mapaCambio = false;
-            if (!string.IsNullOrWhiteSpace(payload.WorldName))
+            MapTileMetadata? metadata = _mapManager.MapaActualDatos?.MetadataTiles;
+            double maxZoom = metadata == null
+                ? 20.0
+                : metadata.TileSize * Math.Pow(2, metadata.MaxZoom) / MAP_SIZE * MapViewportController.DigitalZoomFactor;
+            _viewportController.SetMaxZoom(Math.Max(MapViewportController.MinZoom, maxZoom));
+            if (MapScaleTransform.ScaleX > _viewportController.MaxZoom)
             {
-                string nombreMundo = MapManager.ValidarNombreMapa(payload.WorldName);
-                mapaCambio = !string.Equals(_mapManager.MapaActual, nombreMundo, StringComparison.OrdinalIgnoreCase);
-                bool tamañoCambio = payload.WorldSize is double tamañoMundo &&
-                    _mapManager.MapaActualDatos?.TamañoMundo != tamañoMundo;
-                if (mapaCambio || tamañoCambio)
-                {
-                    _mapManager.CargarMapa(nombreMundo, payload.WorldSize);
-                }
+                MapScaleTransform.ScaleX = _viewportController.MaxZoom;
+                MapScaleTransform.ScaleY = _viewportController.MaxZoom;
+                _viewportRefreshTimer.Start();
+            }
+        }
+
+        private string? ActualizarMapaDesdePayload(ArmaPayload payload, bool permitirCargarMapa = true)
+        {
+            string? nombreMundo = string.IsNullOrWhiteSpace(payload.WorldName)
+                ? null
+                : MapManager.ValidarNombreMapa(payload.WorldName);
+            bool mapaCambio = nombreMundo != null &&
+                !string.Equals(_mapManager.MapaActual, nombreMundo, StringComparison.OrdinalIgnoreCase);
+            bool tamañoCambio = nombreMundo != null && payload.WorldSize is double tamañoRecibido &&
+                _mapManager.MapaActualDatos?.TamañoMundo != tamañoRecibido;
+
+            if (permitirCargarMapa && nombreMundo != null && (mapaCambio || tamañoCambio))
+            {
+                _mapManager.CargarMapa(nombreMundo, payload.WorldSize);
+                ActualizarLimiteZoomMapa();
             }
 
-            if (_mapManager.MapaActualDatos != null)
+            MapaActual? mapaActual = _mapManager.MapaActualDatos;
+            double tamañoAnterior = _worldSize;
+            if (mapaActual != null && (nombreMundo == null ||
+                string.Equals(mapaActual.NombreMapa, nombreMundo, StringComparison.OrdinalIgnoreCase)))
             {
-                _worldSize = _mapManager.MapaActualDatos.TamañoMundo;
+                _worldSize = mapaActual.MetadataTiles.WorldSize;
             }
 
-            bool cuadriculaCambio = payload.GridSize is double gridSize && _gridSize != gridSize;
-            if (payload.GridSize is double nuevoGridSize)
+            if (payload.WorldSize is double tamañoMundo && double.IsFinite(tamañoMundo) && tamañoMundo > 0)
             {
-                _gridSize = nuevoGridSize;
+                _worldSize = tamañoMundo;
             }
 
-            if (mapaCambio || cuadriculaCambio)
+            if (mapaCambio || Math.Abs(tamañoAnterior - _worldSize) >= 0.001 ||
+                Math.Abs(_worldSizeAtGridRender - _worldSize) >= 0.001)
             {
-                RedibujarCuadricula(_gridSize);
+                ActualizarCuadriculaDinamica();
             }
 
             return null;
@@ -2073,8 +2281,6 @@ namespace AthenaTacticalMap.Views
                 "CIV" => "CIV",
                 _ => "INDFOR"
             };
-            double xNormalizada = Math.Clamp(coordenadaMundoX / _worldSize, 0, 1);
-            double yNormalizada = Math.Clamp(coordenadaMundoY / _worldSize, 0, 1);
             string grupoId = jugadorJson.GetArrayLength() > 4 && jugadorJson[4].ValueKind == JsonValueKind.String
                 ? jugadorJson[4].GetString() ?? string.Empty
                 : string.Empty;
@@ -2085,8 +2291,8 @@ namespace AthenaTacticalMap.Views
                 Nombre = nombre,
                 GrupoId = grupoId,
                 Bando = bando,
-                PosX = xNormalizada * MAP_SIZE,
-                PosY = (1 - yNormalizada) * MAP_SIZE,
+                PosX = WorldMetersToCanvas(coordenadaMundoX, isNorthing: false),
+                PosY = WorldMetersToCanvas(coordenadaMundoY, isNorthing: true),
                 TipoMarker = bando switch
                 {
                     "BLUFOR" => "b_inf",

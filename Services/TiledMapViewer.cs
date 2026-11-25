@@ -1,48 +1,33 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using System.Windows;
 
 namespace AthenaTacticalMap.Services
 {
     public sealed class TiledMapViewer
     {
-        private const int CacheCapacity = 192;
-
         private readonly Canvas _canvas;
         private readonly ScrollViewer _scrollViewer;
         private readonly ScaleTransform _scaleTransform;
         private readonly double _canvasWidth;
         private readonly double _canvasHeight;
         private readonly Dictionary<string, Image> _visibleImages = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, CacheEntry> _tileCache = new(StringComparer.OrdinalIgnoreCase);
-        private readonly LinkedList<string> _cacheOrder = new();
-        private readonly HashSet<string> _missingTiles = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, bool> _layerVisibility = new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["sat"] = true,
-            ["elevation"] = false,
-            ["roads"] = false,
-            ["locations"] = false
-        };
+        private readonly ConcurrentDictionary<string, byte> _pendingTiles = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, DateTime> _tileRetryAfter = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _visibleTileKeys = new(StringComparer.OrdinalIgnoreCase);
         private readonly MapManager _mapManager;
         private MapaActual? _mapa;
-
-        private sealed record CacheEntry(BitmapImage Bitmap, LinkedListNode<string> OrderNode);
-        private sealed record LayerDefinition(string Name, double Opacity, int ZIndex);
-
-        private static readonly LayerDefinition[] Layers =
-        {
-            new("sat", 1.0, 0),
-            new("elevation", 0.48, 1),
-            new("roads", 0.88, 2),
-            new("locations", 0.76, 3)
-        };
+        private CancellationTokenSource _mapCancellation = new();
+        private int _mapGeneration;
 
         public TiledMapViewer(Canvas canvas, ScrollViewer scrollViewer, ScaleTransform scaleTransform,
             double canvasWidth, double canvasHeight, MapManager mapManager)
@@ -62,33 +47,28 @@ namespace AthenaTacticalMap.Services
             _mapManager.CargarMapa(worldName);
         }
 
-        private void MapaManager_MapaCambiado(MapaActual mapa)
+        private void MapaManager_MapaCambiado(MapaActual? mapa)
         {
+            _mapCancellation.Cancel();
+            _mapCancellation.Dispose();
+            _mapCancellation = new CancellationTokenSource();
             _mapa = mapa;
+            _mapGeneration++;
+            _visibleTileKeys.Clear();
+            _tileRetryAfter.Clear();
             _visibleImages.Clear();
             _canvas.Children.Clear();
-            _missingTiles.Clear();
-            _tileCache.Clear();
-            _cacheOrder.Clear();
-            Actualizar();
-        }
-
-        public void EstablecerCapaVisible(string capa, bool visible)
-        {
-            if (!_layerVisibility.ContainsKey(capa))
+            if (mapa != null)
             {
-                throw new ArgumentException("La capa solicitada no es válida.", nameof(capa));
+                Actualizar();
             }
-
-            _layerVisibility[capa] = visible;
-            Actualizar();
         }
 
         public void Actualizar()
         {
             MapaActual? mapa = _mapa;
             double escala = _scaleTransform.ScaleX;
-            if (mapa == null || mapa.Columnas <= 0 || mapa.Filas <= 0 || !double.IsFinite(escala) || escala <= 0 ||
+            if (mapa == null || !double.IsFinite(escala) || escala <= 0 ||
                 _scrollViewer.ViewportWidth <= 0 || _scrollViewer.ViewportHeight <= 0)
             {
                 return;
@@ -98,59 +78,46 @@ namespace AthenaTacticalMap.Services
             double vistaArriba = _scrollViewer.VerticalOffset / escala;
             double vistaDerecha = vistaIzquierda + _scrollViewer.ViewportWidth / escala;
             double vistaAbajo = vistaArriba + _scrollViewer.ViewportHeight / escala;
-            int minX = Math.Clamp((int)Math.Floor(vistaIzquierda / _canvasWidth * mapa.Columnas), 0, mapa.Columnas - 1);
-            int minY = Math.Clamp((int)Math.Floor(vistaArriba / _canvasHeight * mapa.Filas), 0, mapa.Filas - 1);
-            int maxX = Math.Clamp((int)Math.Floor(vistaDerecha / _canvasWidth * mapa.Columnas), 0, mapa.Columnas - 1);
-            int maxY = Math.Clamp((int)Math.Floor(vistaAbajo / _canvasHeight * mapa.Filas), 0, mapa.Filas - 1);
-
+            MapTileMetadata metadata = mapa.MetadataTiles;
             var visibles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var capa in Layers)
+            int z = CalcularNivelZoom(metadata, escala);
+            int tilesPorLado = 1 << z;
+            int minX = Math.Clamp((int)Math.Floor(vistaIzquierda / _canvasWidth * tilesPorLado), 0, tilesPorLado - 1);
+            int minY = Math.Clamp((int)Math.Floor(vistaArriba / _canvasHeight * tilesPorLado), 0, tilesPorLado - 1);
+            int maxX = Math.Clamp((int)Math.Floor(vistaDerecha / _canvasWidth * tilesPorLado), 0, tilesPorLado - 1);
+            int maxY = Math.Clamp((int)Math.Floor(vistaAbajo / _canvasHeight * tilesPorLado), 0, tilesPorLado - 1);
+            int generation = _mapGeneration;
+            CancellationToken cancellationToken = _mapCancellation.Token;
+            for (int y = minY; y <= maxY; y++)
             {
-                if (!_layerVisibility[capa.Name])
+                for (int x = minX; x <= maxX; x++)
                 {
-                    continue;
-                }
-
-                for (int y = minY; y <= maxY; y++)
-                {
-                    for (int x = minX; x <= maxX; x++)
+                    for (int parentZ = metadata.MinZoom; parentZ < z; parentZ++)
                     {
-                        int decodeWidth = Math.Clamp((int)Math.Ceiling(_canvasWidth / mapa.Columnas * escala), 1, mapa.TamañoTile);
-                        string clave = CrearClave(capa.Name, x, y, decodeWidth);
-                        visibles.Add(clave);
-                        if (_visibleImages.ContainsKey(clave))
+                        int parentX = x >> (z - parentZ);
+                        int parentY = y >> (z - parentZ);
+                        string parentKey = CrearClave(parentZ, parentX, parentY);
+                        if (File.Exists(mapa.ObtenerRutaTileXYZ(parentZ, parentX, parentY)))
                         {
-                            continue;
+                            visibles.Add(parentKey);
+                            if (!_visibleImages.ContainsKey(parentKey))
+                            {
+                                _ = CargarTileXYZAsync(mapa, parentZ, parentX, parentY, parentKey, generation, cancellationToken);
+                            }
                         }
+                    }
 
-                        BitmapImage? bitmap = ObtenerBitmap(capa.Name, x, y, decodeWidth);
-                        if (bitmap == null)
-                        {
-                            continue;
-                        }
-
-                        double left = x * _canvasWidth / mapa.Columnas;
-                        double top = y * _canvasHeight / mapa.Filas;
-                        double width = Math.Min(_canvasWidth / mapa.Columnas, _canvasWidth - left);
-                        double height = Math.Min(_canvasHeight / mapa.Filas, _canvasHeight - top);
-                        var image = new Image
-                        {
-                            Source = bitmap,
-                            Width = width,
-                            Height = height,
-                            Stretch = Stretch.Fill,
-                            Opacity = capa.Opacity,
-                            IsHitTestVisible = false
-                        };
-                        Canvas.SetLeft(image, left);
-                        Canvas.SetTop(image, top);
-                        Panel.SetZIndex(image, capa.ZIndex);
-                        _canvas.Children.Add(image);
-                        _visibleImages.Add(clave, image);
+                    string key = CrearClave(z, x, y);
+                    visibles.Add(key);
+                    if (!_visibleImages.ContainsKey(key))
+                    {
+                        _ = CargarTileXYZAsync(mapa, z, x, y, key, generation, cancellationToken);
                     }
                 }
             }
 
+            _visibleTileKeys.Clear();
+            _visibleTileKeys.UnionWith(visibles);
             foreach (string key in _visibleImages.Keys.Where(key => !visibles.Contains(key)).ToArray())
             {
                 _canvas.Children.Remove(_visibleImages[key]);
@@ -158,58 +125,112 @@ namespace AthenaTacticalMap.Services
             }
         }
 
-        private BitmapImage? ObtenerBitmap(string capa, int x, int y, int decodeWidth)
+        private int CalcularNivelZoom(MapTileMetadata metadata, double escala)
         {
-            MapaActual? mapa = _mapa;
-            if (mapa == null)
+            double zoomContinuo = Math.Log2(_canvasWidth * escala / metadata.TileSize);
+            if (!double.IsFinite(zoomContinuo))
             {
-                return null;
+                return metadata.MinZoom;
             }
 
-            string ruta = mapa.ObtenerRutaCapa(capa, x, y);
-            if (_tileCache.TryGetValue(ruta, out CacheEntry? entrada))
+            int nivelSolicitado = (int)Math.Floor(zoomContinuo);
+            return Math.Clamp(nivelSolicitado, metadata.MinZoom, metadata.MaxZoom);
+        }
+
+        private async Task CargarTileXYZAsync(MapaActual mapa, int z, int x, int y, string key, int generation,
+            CancellationToken cancellationToken)
+        {
+            if (_tileRetryAfter.TryGetValue(key, out DateTime retryAfter))
             {
-                _cacheOrder.Remove(entrada.OrderNode);
-                _cacheOrder.AddFirst(entrada.OrderNode);
-                return entrada.Bitmap;
+                if (retryAfter == DateTime.MaxValue || retryAfter > DateTime.UtcNow)
+                {
+                    return;
+                }
+                _tileRetryAfter.TryRemove(key, out _);
             }
-            if (_missingTiles.Contains(ruta))
+
+            if (!_pendingTiles.TryAdd(key, 0))
             {
-                return null;
+                return;
             }
 
             try
             {
-                BitmapImage bitmap = capa == "sat"
-                    ? mapa.CargarTile(x, y, decodeWidth)
-                    : mapa.CargarTileCapa(capa, x, y, decodeWidth);
-                var node = _cacheOrder.AddFirst(ruta);
-                _tileCache.Add(ruta, new CacheEntry(bitmap, node));
-                while (_tileCache.Count > CacheCapacity)
+                string ruta = await _mapManager.ObtenerTileXYZAsync(mapa, z, x, y, cancellationToken).ConfigureAwait(false);
+                _tileRetryAfter.TryRemove(key, out _);
+                BitmapImage bitmap = await Task.Run(() => CargarBitmap(ruta)).ConfigureAwait(false);
+                await _canvas.Dispatcher.InvokeAsync(() =>
                 {
-                    LinkedListNode<string>? oldest = _cacheOrder.Last;
-                    if (oldest == null)
+                    if (generation != _mapGeneration || !ReferenceEquals(_mapa, mapa) || !_visibleTileKeys.Contains(key) ||
+                        _visibleImages.ContainsKey(key))
                     {
-                        break;
+                        return;
                     }
-                    _tileCache.Remove(oldest.Value);
-                    _cacheOrder.RemoveLast();
-                }
-                return bitmap;
+
+                    int tilesPorLado = 1 << z;
+                    double tileWidth = _canvasWidth / tilesPorLado;
+                    double tileHeight = _canvasHeight / tilesPorLado;
+                    AgregarImagenTile(key, bitmap, x * tileWidth, y * tileHeight, tileWidth, tileHeight, z);
+                });
             }
-            catch (Exception ex) when (ex is IOException || ex is InvalidOperationException || ex is NotSupportedException ||
-                                       ex is FormatException || ex is ArgumentException || ex is System.Runtime.InteropServices.COMException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                _missingTiles.Add(ruta);
-                AppLogger.Error($"No se pudo cargar el tile de la capa '{capa}' desde '{ruta}'.", ex);
-                Debug.WriteLine($"[METIS - TILE] No se pudo cargar '{ruta}': {ex}");
-                return null;
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                _tileRetryAfter[key] = DateTime.MaxValue;
+                Debug.WriteLine($"[METIS - TILE] Tile XYZ no disponible: {mapa.NombreMapa}/{z}/{x}/{y}");
+            }
+            catch (TaskCanceledException ex)
+            {
+                _tileRetryAfter[key] = DateTime.UtcNow.AddSeconds(20);
+                AppLogger.Error($"Se agotó el tiempo de espera al descargar el tile '{mapa.NombreMapa}/{z}/{x}/{y}'.", ex);
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is IOException || ex is InvalidOperationException ||
+                                       ex is NotSupportedException || ex is FormatException || ex is ArgumentException ||
+                                       ex is System.Runtime.InteropServices.COMException)
+            {
+                _tileRetryAfter[key] = DateTime.UtcNow.AddSeconds(20);
+                AppLogger.Error($"No se pudo obtener el tile XYZ '{mapa.NombreMapa}/{z}/{x}/{y}'.", ex);
+            }
+            finally
+            {
+                _pendingTiles.TryRemove(key, out _);
             }
         }
 
-        private string CrearClave(string capa, int x, int y, int decodeWidth)
+        private void AgregarImagenTile(string key, BitmapImage bitmap, double left, double top,
+            double width, double height, int zIndex)
         {
-            return $"{_mapa?.NombreMapa}|{capa}|{x}|{y}|{decodeWidth}";
+            var image = new Image
+            {
+                Source = bitmap,
+                Width = width,
+                Height = height,
+                Stretch = Stretch.Fill,
+                IsHitTestVisible = false
+            };
+            Canvas.SetLeft(image, left);
+            Canvas.SetTop(image, top);
+            Panel.SetZIndex(image, zIndex);
+            _canvas.Children.Add(image);
+            _visibleImages[key] = image;
+        }
+
+        private static BitmapImage CargarBitmap(string ruta)
+        {
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.UriSource = new Uri(Path.GetFullPath(ruta), UriKind.Absolute);
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+
+        private static string CrearClave(int z, int x, int y)
+        {
+            return $"xyz|{z}|{x}|{y}";
         }
     }
 }

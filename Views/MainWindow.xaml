@@ -77,7 +77,6 @@
                     </Menu.Resources>
                     <MenuItem Header="Archivo">
                         <MenuItem Header="Reconectar con Arma 3" Click="MenuReconectarArma_Click"/>
-                        <MenuItem Header="Importar Mapa..." Click="MenuImportarMapa_Click"/>
                         <MenuItem Header="Salir" Click="MenuSalir_Click"/>
                     </MenuItem>
                     <MenuItem Header="Ayuda">
@@ -117,7 +116,7 @@
                         <ScaleTransform x:Name="MapScaleTransform" ScaleX="1" ScaleY="1" CenterX="0" CenterY="0" />
                     </Canvas.LayoutTransform>
 
-                    <Canvas x:Name="MapaTilesCanvas" Width="2048" Height="2048" IsHitTestVisible="False"/>
+                    <Canvas x:Name="MapaTilesCanvas" Width="2048" Height="2048" IsHitTestVisible="False" ClipToBounds="True"/>
 
                     <ItemsControl x:Name="MapaUnidades" ItemTemplate="{StaticResource JugadorMapaTemplate}" Width="2048" Height="2048">
                         <ItemsControl.ItemsPanel>
@@ -145,21 +144,12 @@
             </ScrollViewer>
             <Canvas x:Name="GridLabelsOverlay" IsHitTestVisible="False" ClipToBounds="True" Panel.ZIndex="5"/>
 
-            <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="20" Background="#CC202020" BorderBrush="#FF606060" BorderThickness="1" CornerRadius="4" Padding="8" Panel.ZIndex="15">
-                <StackPanel>
-                    <CheckBox x:Name="CheckCapaSat" Content="Satélite" IsChecked="True" Foreground="White" Checked="CapasMapa_Changed" Unchecked="CapasMapa_Changed" Margin="2"/>
-                    <CheckBox x:Name="CheckCapaElevacion" Content="Elevación" Foreground="White" Checked="CapasMapa_Changed" Unchecked="CapasMapa_Changed" Margin="2"/>
-                    <CheckBox x:Name="CheckCapaCarreteras" Content="Carreteras" Foreground="White" Checked="CapasMapa_Changed" Unchecked="CapasMapa_Changed" Margin="2"/>
-                    <CheckBox x:Name="CheckCapaUbicaciones" Content="Ubicaciones" Foreground="White" Checked="CapasMapa_Changed" Unchecked="CapasMapa_Changed" Margin="2"/>
-                </StackPanel>
-            </Border>
-
             <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="20" Background="{DynamicResource PanelBackground}" CornerRadius="5" Padding="10">
                 <StackPanel>
                     <TextBlock x:Name="TextoMapa" Text="Mapa Listo. Rueda para Zoom, botón derecho para mover." Foreground="{DynamicResource TextPrimary}" FontSize="14" FontWeight="SemiBold"/>
-                    <StackPanel x:Name="PanelProgresoImportacion" Visibility="Collapsed" Margin="0,6,0,2">
-                        <TextBlock x:Name="TextoProgresoImportacion" Text="Preparando importación..." Foreground="{DynamicResource TextPrimary}" FontSize="11" Margin="0,0,0,3"/>
-                        <ProgressBar x:Name="BarraProgresoImportacion" Minimum="0" Maximum="100" Height="8" Width="260"/>
+                    <StackPanel x:Name="PanelProgresoDescarga" Visibility="Collapsed" Margin="0,6,0,2">
+                        <TextBlock x:Name="TextoProgresoDescarga" Text="Preparando descarga..." Foreground="White" FontSize="11" Margin="0,0,0,3"/>
+                        <ProgressBar x:Name="BarraProgresoDescarga" Minimum="0" Maximum="100" Height="8" Width="260"/>
                     </StackPanel>
                     <TextBlock x:Name="TxtEscala" Text="Grid: 1k | Mundo: 30.72k m" Foreground="{DynamicResource Accent}" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0"/>
                 </StackPanel>
@@ -375,7 +365,7 @@
                         <ListBox x:Name="ListaConfigMapas" Height="300" Background="#FF202020" Foreground="White" BorderBrush="#FF606060" BorderThickness="1"/>
                         <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                             <Button Content="Establecer como actual" Padding="10,5" Click="BtnAplicarMapa_Click"/>
-                            <Button Content="Importar Mapa..." Padding="10,5" Margin="8,0,0,0" Click="MenuImportarMapa_Click"/>
+                            <Button Content="Eliminar mapa" Padding="10,5" Margin="8,0,0,0" Background="#FFC62828" Foreground="White" Click="BtnEliminarMapa_Click"/>
                         </StackPanel>
                     </StackPanel>
                     <StackPanel x:Name="VistaConfigApariencia" Visibility="Collapsed">

@@ -8,7 +8,6 @@
     <UseWPF>true</UseWPF>
   </PropertyGroup>
   <ItemGroup>
-    <Resource Include="Assets\**" Exclude="Assets\Maps\**" />
-    <Content Include="Assets\Maps\**\*.webp" CopyToOutputDirectory="PreserveNewest" />
+    <Resource Include="Assets\**" />
   </ItemGroup>
 </Project>

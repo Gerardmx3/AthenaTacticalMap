@@ -2,21 +2,22 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace AthenaTacticalMap.Services
 {
     public sealed class MapManager
     {
-        private const double TamañoMundoPredeterminado = 30720;
-
-        public sealed record ProgresoImportacion(string NombreMapa, int ArchivosProcesados, int TotalArchivos, double Porcentaje);
+        private readonly GithubMapDownloader _githubMapDownloader = new();
 
         public List<string> MapasDisponibles { get; private set; } = new();
         public string MapaActual { get; private set; } = string.Empty;
         public string CarpetaMapas { get; }
         public MapaActual? MapaActualDatos { get; private set; }
 
-        public event Action<MapaActual>? MapaCambiado;
+        public event Action<MapaActual?>? MapaCambiado;
 
         public MapManager(string? carpetaMapas = null)
         {
@@ -33,11 +34,49 @@ namespace AthenaTacticalMap.Services
         {
             Directory.CreateDirectory(CarpetaMapas);
             MapasDisponibles = Directory.EnumerateDirectories(CarpetaMapas)
+                .Where(EsMapaXYZValido)
                 .Select(Path.GetFileName)
                 .Where(nombre => !string.IsNullOrWhiteSpace(nombre))
                 .Select(nombre => nombre!)
                 .OrderBy(nombre => nombre, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+        }
+
+        public bool EstaMapaInstalado(string worldName)
+        {
+            string nombreMapa = ValidarNombreMapa(worldName);
+            string? carpetaExistente = Directory.EnumerateDirectories(CarpetaMapas)
+                .FirstOrDefault(carpeta => string.Equals(Path.GetFileName(carpeta), nombreMapa, StringComparison.OrdinalIgnoreCase));
+            return carpetaExistente != null && EsMapaXYZValido(carpetaExistente);
+        }
+
+        public void EliminarMapa(string worldName)
+        {
+            string nombreMapa = ValidarNombreMapa(worldName);
+            string? carpetaExistente = Directory.EnumerateDirectories(CarpetaMapas)
+                .FirstOrDefault(carpeta => string.Equals(Path.GetFileName(carpeta), nombreMapa, StringComparison.OrdinalIgnoreCase));
+            if (carpetaExistente == null)
+            {
+                throw new DirectoryNotFoundException($"No se encontró la caché del mapa '{nombreMapa}'.");
+            }
+
+            string rutaCompleta = Path.GetFullPath(carpetaExistente);
+            string raizCompleta = Path.GetFullPath(CarpetaMapas).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            if (!rutaCompleta.StartsWith(raizCompleta, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("La ruta del mapa está fuera de la carpeta de caché.");
+            }
+
+            if (string.Equals(MapaActual, nombreMapa, StringComparison.OrdinalIgnoreCase))
+            {
+                MapaActual = string.Empty;
+                MapaActualDatos = null;
+                MapaCambiado?.Invoke(null);
+            }
+
+            Directory.Delete(rutaCompleta, recursive: true);
+            ActualizarMapasDisponibles();
         }
 
         public MapaActual CargarMapa(string worldName, double? tamañoMundo = null)
@@ -49,64 +88,50 @@ namespace AthenaTacticalMap.Services
             string nombreCarpeta = carpetaExistente ?? nombreSolicitado;
             Directory.CreateDirectory(Path.Combine(CarpetaMapas, nombreCarpeta));
 
-            double tamaño = tamañoMundo ??
-                (string.Equals(MapaActual, nombreCarpeta, StringComparison.OrdinalIgnoreCase) && MapaActualDatos != null
-                    ? MapaActualDatos.TamañoMundo
-                    : TamañoMundoPredeterminado);
-            EstablecerMapaActual(nombreCarpeta, tamaño, notificar: true);
+            MapTileMetadata? metadataTiles = LeerMetadataTilesLocal(nombreCarpeta);
+            if (metadataTiles == null)
+            {
+                throw new InvalidOperationException($"El mapa '{nombreCarpeta}' no tiene una caché XYZ válida.");
+            }
+
+            double tamaño = tamañoMundo ?? metadataTiles.WorldSize;
+            EstablecerMapaActual(nombreCarpeta, tamaño, metadataTiles, notificar: true);
             ActualizarMapasDisponibles();
             return MapaActualDatos!;
         }
 
-        public string ImportarMapaDesdeCarpeta(string carpetaOrigen, string worldName, IProgress<ProgresoImportacion>? progreso = null)
+        public async Task DescargarMapaAsync(string worldName,
+            IProgress<GithubMapDownloader.ProgresoDescarga>? progreso = null,
+            CancellationToken cancellationToken = default)
         {
-            string origen = Path.GetFullPath(carpetaOrigen);
-            if (!Directory.Exists(origen))
-            {
-                throw new DirectoryNotFoundException($"No existe la carpeta seleccionada: {origen}");
-            }
-
             string nombreMapa = ValidarNombreMapa(worldName);
-            string destino = Path.GetFullPath(Path.Combine(CarpetaMapas, nombreMapa));
-            ValidarRutasNoSuperpuestas(origen, destino);
-
-            string[] archivos = Directory.EnumerateFiles(origen, "*", SearchOption.AllDirectories).ToArray();
-            if (archivos.Length == 0)
-            {
-                throw new InvalidDataException("La carpeta seleccionada no contiene archivos para importar.");
-            }
-
-            long totalBytes = archivos.Sum(archivo => new FileInfo(archivo).Length);
-            long bytesProcesados = 0;
-            int archivosProcesados = 0;
-            byte[] buffer = new byte[81920];
-
-            foreach (string archivoOrigen in archivos)
-            {
-                string rutaRelativa = Path.GetRelativePath(origen, archivoOrigen);
-                string archivoDestino = Path.Combine(destino, rutaRelativa);
-                Directory.CreateDirectory(Path.GetDirectoryName(archivoDestino)!);
-
-                using (var streamOrigen = new FileStream(archivoOrigen, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var streamDestino = new FileStream(archivoDestino, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    int leidos;
-                    while ((leidos = streamOrigen.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        streamDestino.Write(buffer, 0, leidos);
-                        bytesProcesados += leidos;
-                        progreso?.Report(new ProgresoImportacion(nombreMapa, archivosProcesados, archivos.Length,
-                            totalBytes == 0 ? 100 : bytesProcesados * 100d / totalBytes));
-                    }
-                }
-
-                archivosProcesados++;
-                progreso?.Report(new ProgresoImportacion(nombreMapa, archivosProcesados, archivos.Length,
-                    totalBytes == 0 ? 100 : bytesProcesados * 100d / totalBytes));
-            }
-
+            string? carpetaExistente = Directory.EnumerateDirectories(CarpetaMapas)
+                .Select(Path.GetFileName)
+                .FirstOrDefault(nombre => string.Equals(nombre, nombreMapa, StringComparison.OrdinalIgnoreCase));
+            string nombreCarpeta = carpetaExistente ?? nombreMapa;
+            string destino = Path.Combine(CarpetaMapas, nombreCarpeta);
+            Directory.CreateDirectory(destino);
+            await _githubMapDownloader.PrepararMapaAsync(nombreMapa, destino, CarpetaMapas, progreso, cancellationToken)
+                .ConfigureAwait(false);
             ActualizarMapasDisponibles();
-            return nombreMapa;
+        }
+
+        public async Task<string> ObtenerTileXYZAsync(MapaActual mapa, int z, int x, int y,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(mapa);
+            string rutaTile = mapa.ObtenerRutaTileXYZ(z, x, y);
+            if (File.Exists(rutaTile) && new FileInfo(rutaTile).Length > 0)
+            {
+                return rutaTile;
+            }
+
+            MapTileMetadata metadata = mapa.MetadataTiles ??
+                LeerMetadataTilesLocal(mapa.NombreMapa) ??
+                throw new InvalidOperationException($"No hay metadata XYZ disponible para el mapa '{mapa.NombreMapa}'.");
+            await _githubMapDownloader.DescargarTileAsync(metadata,
+                Path.Combine(CarpetaMapas, mapa.NombreMapa), z, x, y, cancellationToken).ConfigureAwait(false);
+            return rutaTile;
         }
 
         public static string ValidarNombreMapa(string worldName)
@@ -121,26 +146,58 @@ namespace AthenaTacticalMap.Services
             return nombre;
         }
 
-        private void EstablecerMapaActual(string nombreMapa, double tamañoMundo, bool notificar)
+        private MapTileMetadata? LeerMetadataTilesLocal(string nombreMapa)
         {
-            var mapa = new MapaActual(nombreMapa, tamañoMundo, CarpetaMapas);
+            string rutaMetadata = Path.Combine(CarpetaMapas, nombreMapa, "tileset.json");
+            if (!File.Exists(rutaMetadata))
+            {
+                return null;
+            }
+
+            MapTileMetadata? metadata = JsonSerializer.Deserialize<MapTileMetadata>(File.ReadAllBytes(rutaMetadata));
+            if (metadata == null)
+            {
+                throw new InvalidDataException($"Los metadatos de tiles del mapa '{nombreMapa}' están vacíos o no son válidos.");
+            }
+
+            metadata.Validate(nombreMapa);
+            return metadata;
+        }
+
+        private bool EsMapaXYZValido(string carpetaMapa)
+        {
+            string? nombreMapa = Path.GetFileName(carpetaMapa);
+            if (string.IsNullOrWhiteSpace(nombreMapa))
+            {
+                return false;
+            }
+
+            try
+            {
+                MapTileMetadata? metadata = LeerMetadataTilesLocal(nombreMapa);
+                if (metadata == null)
+                {
+                    return false;
+                }
+
+                string primerTile = Path.Combine(carpetaMapa, "tiles", metadata.MinZoom.ToString(), "0", "0.png");
+                return File.Exists(primerTile) && new FileInfo(primerTile).Length > 0;
+            }
+            catch (Exception ex) when (ex is IOException || ex is JsonException || ex is InvalidDataException ||
+                                       ex is UnauthorizedAccessException || ex is ArgumentException)
+            {
+                return false;
+            }
+        }
+
+        private void EstablecerMapaActual(string nombreMapa, double tamañoMundo, MapTileMetadata metadataTiles, bool notificar)
+        {
+            var mapa = new MapaActual(nombreMapa, tamañoMundo, CarpetaMapas, metadataTiles);
             MapaActual = nombreMapa;
             MapaActualDatos = mapa;
             if (notificar)
             {
                 MapaCambiado?.Invoke(mapa);
-            }
-        }
-
-        private static void ValidarRutasNoSuperpuestas(string origen, string destino)
-        {
-            string separador = Path.DirectorySeparatorChar.ToString();
-            string origenNormalizado = origen.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + separador;
-            string destinoNormalizado = destino.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + separador;
-            if (origenNormalizado.StartsWith(destinoNormalizado, StringComparison.OrdinalIgnoreCase) ||
-                destinoNormalizado.StartsWith(origenNormalizado, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException("La carpeta de origen y la de destino no pueden coincidir ni estar una dentro de la otra.");
             }
         }
     }
